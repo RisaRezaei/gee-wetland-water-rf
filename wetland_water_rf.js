@@ -1,10 +1,17 @@
 /**
- * Wetland Water Mapping with Random Forest (Landsat 5/7/8/9)
- * ---------------------------------------------------------
- * Maps open water in a lake or wetland from Landsat Collection 2 with a
- * Random Forest trained on six reflectance bands and eight spectral water
- * indices, and applies the same model to other years to build a water-area
- * series.
+ * Wetland Water Mapping with Random Forest (Landsat 5/7/8/9, Sentinel-2, Sentinel-1)
+ * ---------------------------------------------------------------------------------
+ * Maps open water in a lake or wetland from Landsat Collection 2 (and, from
+ * late 2015, Sentinel-2 harmonized to Landsat by NASA HLS) with a Random
+ * Forest trained on six reflectance bands and eight spectral water indices,
+ * and applies the same model to other years to build a water-area series.
+ *
+ * Cloud gaps (from 2015)
+ *   Months in which clouds hide a pixel from every optical scene are filled
+ *   with a second Random Forest on Sentinel-1 radar backscatter (VV, VH),
+ *   which sees through clouds. Radar water is limited to low terrain (height
+ *   above the nearest drainage, MERIT Hydro), where shadows cannot mimic
+ *   water. The map records which source decided each pixel.
  *
  * Mapping
  *   'monthly'  : (default) every month of the season is composited and
@@ -47,7 +54,7 @@
  *   then start the exports from the Tasks tab.
  *
  * Author: Parisa Abbasalizadehrezaei · https://risarezaei.github.io
- * License: MIT · Version 1.3.0
+ * License: MIT · Version 1.4.0
  */
 
 // =============================== CONFIG ===================================
@@ -67,6 +74,7 @@ var CONFIG = {
   season: ['07-01', '09-30'],    // month-day window of the composite (one calendar year)
   maxSceneCloud: 60,             // skip scenes cloudier than this (%)
   useLandsat7: true,             // L7 has SLC-off gaps after May 2003
+  useSentinel2: false,           // add Sentinel-2 from NASA HLS (HLSS30, from Nov 2015); slower on large areas
   mapping: 'monthly',            // 'monthly' (water frequency) or 'seasonal' (v1.2.0)
 
   trainingSource: 'auto',        // 'auto' or 'drawn'
@@ -92,6 +100,14 @@ var CONFIG = {
   areaScale: 60,                 // metres; coarser is faster for large lakes
   minObservedFraction: 0.95,     // years with less of the ROI observed are flagged
 
+  // Sentinel-1 radar fills months that clouds hide from all optical scenes.
+  sar: {
+    use: true,                   // false = optical only (version 1.3.0)
+    trainYears: [2016, 2018, 2020], // JRC monthly labels for the radar model (2015-2021)
+    maxHand: 15,                 // metres above the nearest drainage; higher ground is never radar water
+    speckleRadius: 30            // metres; focal median against speckle
+  },
+
   exportMap: true,
   exportTables: true,
   driveFolder: 'earthengine',
@@ -111,6 +127,11 @@ if (CONFIG.trainingSource === 'auto' &&
 if (CONFIG.mapping !== 'monthly' && CONFIG.mapping !== 'seasonal') {
   throw new Error("CONFIG.mapping must be 'monthly' or 'seasonal'.");
 }
+if (CONFIG.sar.use && CONFIG.sar.trainYears.some(function (y) { return y < 2015 || y > 2021; })) {
+  throw new Error('CONFIG.sar.trainYears must lie in 2015-2021 (Sentinel-1 and the JRC monthly history).');
+}
+var SAR_START = 2015;            // first year with Sentinel-1 radar
+var USE_SAR = CONFIG.sar.use && CONFIG.mapping === 'monthly';
 
 var roi = CONFIG.roi;
 var NAMES = ['blue', 'green', 'red', 'nir', 'swir1', 'swir2'];
@@ -125,10 +146,27 @@ function prepare(bands) {
       .and(qa.bitwiseAnd(1 << 4).eq(0))           // cloud shadow
       .and(img.select('QA_RADSAT').eq(0));        // saturation
     return img.select(bands, NAMES)
-      .multiply(0.0000275).add(-0.2)
+      .multiply(0.0000275).add(-0.2).toFloat()
       .updateMask(clear)
       .copyProperties(img, ['system:time_start']);
   };
+}
+
+// NASA Harmonized Landsat Sentinel-2 (HLSS30 v2.0): Sentinel-2 surface
+// reflectance adjusted to the Landsat 8 OLI bands and resampled to 30 m
+// (Claverie et al., 2018). Fmask bits 1-3: cloud, adjacent cloud, shadow.
+var HLS = ['B2', 'B3', 'B4', 'B8A', 'B11', 'B12'];
+function prepareHls(img) {
+  var fm = img.select('Fmask');
+  var clear = fm.bitwiseAnd((1 << 1) | (1 << 2) | (1 << 3)).eq(0);
+  return img.select(HLS, NAMES).toFloat().updateMask(clear)
+    .copyProperties(img, ['system:time_start']);
+}
+function hlsFlags(img) {
+  var fm = img.select('Fmask');
+  var valid = img.select('B4').mask().gt(0);
+  var cloudy = fm.bitwiseAnd((1 << 1) | (1 << 2) | (1 << 3)).neq(0).and(valid);
+  return cloudy.rename('cloudy').addBands(valid.rename('valid')).toUint16();
 }
 
 var L57 = ['SR_B1', 'SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B7'];
@@ -156,6 +194,11 @@ function landsatRange(start, end, cloudsOnly) {
     .merge(get('LANDSAT/LC08/C02/T1_L2', L89))
     .merge(get('LANDSAT/LC09/C02/T1_L2', L89));
   if (CONFIG.useLandsat7) col = col.merge(get('LANDSAT/LE07/C02/T1_L2', L57));
+  if (CONFIG.useSentinel2) {
+    var hls = ee.ImageCollection('NASA/HLS/HLSS30/v002').filterBounds(roi).filterDate(start, end);
+    col = col.merge(cloudsOnly ? hls.map(hlsFlags)
+      : hls.filter(ee.Filter.lt('CLOUD_COVERAGE', CONFIG.maxSceneCloud)).map(prepareHls));
+  }
   return col;
 }
 
@@ -320,6 +363,69 @@ var classifier = ee.Classifier.smileRandomForest({
 }).setOutputMode('PROBABILITY')
   .train({features: training, classProperty: 'class', inputProperties: CONFIG.features});
 
+// ---- Sentinel-1 radar for cloud gaps --------------------------------------
+// Monthly median of all Sentinel-1 IW scenes with VV and VH (dB), smoothed
+// with a focal median against speckle, plus the VV-VH difference. Open water
+// is a smooth surface and returns little energy, so it is dark in both bands.
+var SAR_FEATURES = ['VV', 'VH', 'VVminusVH'];
+var hand = ee.Image('MERIT/Hydro/v1_0_1').select('hnd');
+var lowGround = hand.unmask(0).lte(CONFIG.sar.maxHand);
+
+function sarMonth(year, m) {
+  var w = monthWindow(year, m);
+  var col = ee.ImageCollection('COPERNICUS/S1_GRD').filterBounds(roi).filterDate(w[0], w[1])
+    .filter(ee.Filter.eq('instrumentMode', 'IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+    .select(['VV', 'VH'])
+    .map(function (img) { return img.updateMask(img.select('VV').gt(-30)); }); // scene-edge noise
+  var empty = ee.Image.constant([0, 0]).rename(['VV', 'VH']).updateMask(0);
+  var med = ee.Image(ee.Algorithms.If(col.size().gt(0), col.median(), empty))
+    .focalMedian(CONFIG.sar.speckleRadius, 'circle', 'meters');
+  return med.addBands(med.select('VV').subtract(med.select('VH')).rename('VVminusVH'))
+    .clip(roi);
+}
+
+var sarClassifier = null;
+var sarHoldout = null;
+if (USE_SAR) {
+  // Same four strata and JRC monthly labels as the optical model, on the
+  // radar composite of the same month.
+  var occ = ee.Image('JRC/GSW1_4/GlobalSurfaceWater').select('occurrence').unmask(0);
+  var sarPer = Math.max(1, Math.round(
+    CONFIG.samplesPerClass / 2 / CONFIG.sar.trainYears.length / MONTHS.length));
+  var sarParts = [];
+  CONFIG.sar.trainYears.forEach(function (y) {
+    MONTHS.forEach(function (m) {
+      var ref = jrcMonth(y, m);
+      var stratum = ee.Image(4)
+        .where(ref.eq(0).and(occ.gt(0)), 3)
+        .where(ref.eq(1).and(occ.lt(90)), 2)
+        .where(ref.eq(1).and(occ.gte(90)), 1)
+        .updateMask(ref.mask()).rename('stratum').toInt();
+      sarParts.push(sarMonth(y, m).addBands(stratum).updateMask(lowGround).stratifiedSample({
+        numPoints: sarPer, classBand: 'stratum', region: roi, scale: 30,
+        seed: CONFIG.seed + 7 * y + m, geometries: true, tileScale: 4
+      }).map(function (f) {
+        return f.set('class', ee.Number(f.get('stratum')).lte(2));
+      }));
+    });
+  });
+  var sarSamples = ee.FeatureCollection(sarParts).flatten();
+  sarSamples = CONFIG.blockSize > 0
+    ? ee.Image.random(CONFIG.seed).reduceRegions({
+        collection: sarSamples, reducer: ee.Reducer.first().setOutputs(['rand']),
+        scale: CONFIG.blockSize, crs: 'EPSG:3857'})
+    : sarSamples.randomColumn('rand', CONFIG.seed);
+  sarClassifier = ee.Classifier.smileRandomForest({
+    numberOfTrees: CONFIG.nTrees, seed: CONFIG.seed
+  }).setOutputMode('PROBABILITY').train({
+    features: sarSamples.filter(ee.Filter.lt('rand', CONFIG.trainFraction)),
+    classProperty: 'class', inputProperties: SAR_FEATURES
+  });
+  sarHoldout = sarSamples.filter(ee.Filter.gte('rand', CONFIG.trainFraction));
+}
+
 // Water map of one year. Bands:
 //   water             1 = water, 0 = not water (masked where never observed)
 //   water_frequency   share of the observed months that were water
@@ -327,16 +433,30 @@ var classifier = ee.Classifier.smileRandomForest({
 // A pixel is water if it was water in at least half of its observed months,
 // the same rule as the JRC reference (jrcReference). With 'seasonal' there
 // is one composite, so frequency is 0 or 1.
+// From 2015, a month that no optical scene saw clear is taken from the
+// Sentinel-1 model (above the maxHand terrain limit, radar never maps water).
+//   radar_months      number of observed months decided by radar
 function classifyYear(year) {
-  var col = ee.ImageCollection(composites(year).map(function (img) {
+  var useSar = USE_SAR && year >= SAR_START;
+  var imgs = composites(year).map(function (img, i) {
     var p = img.select(CONFIG.features).classify(classifier).rename('p');
-    return p.gte(0.5).rename('w').addBands(p);
-  }));
+    var opt = p.gte(0.5).rename('w').addBands(p).addBands(ee.Image(0).rename('radar'))
+      .updateMask(p.mask()).toFloat();
+    if (!useSar) return opt;
+    // Radar is classified only where no optical scene saw the pixel this month.
+    var s = sarMonth(year, MONTHS[i]).updateMask(p.mask().not());
+    var ps = s.select(SAR_FEATURES).classify(sarClassifier).multiply(lowGround).rename('p');
+    var rad = ps.gte(0.5).rename('w').addBands(ps).addBands(ee.Image(1).rename('radar'))
+      .updateMask(s.select('VV').mask()).toFloat();
+    return ee.ImageCollection([rad, opt]).mosaic().toFloat(); // optical wins where it saw the pixel
+  });
+  var col = ee.ImageCollection(imgs);
   var observed = col.select('w').count();
   var waterMonths = col.select('w').sum();
   return waterMonths.multiply(2).gte(observed).rename('water').toByte()
     .addBands(waterMonths.divide(observed).rename('water_frequency'))
     .addBands(col.select('p').mean().rename('water_probability'))
+    .addBands(col.select('radar').sum().rename('radar_months'))
     .updateMask(observed.gt(0));
 }
 
@@ -353,6 +473,14 @@ print('Overall accuracy', cm.accuracy());
 print("Producer's accuracy [land, water]", cm.producersAccuracy());
 print("User's accuracy [land, water]", cm.consumersAccuracy());
 print('Kappa (for comparison only; see the disagreement measures in part 2)', cm.kappa());
+if (USE_SAR) {
+  var cmSar = sarHoldout.classify(sarClassifier).map(function (f) {
+    return f.set('predicted', ee.Number(f.get('classification')).gte(0.5));
+  }).errorMatrix('class', 'predicted', [0, 1]);
+  print('Radar model (Sentinel-1, used for cloud gaps from ' + SAR_START + '): hold-out overall accuracy',
+    cmSar.accuracy(), "producer's [land, water]", cmSar.producersAccuracy(),
+    "user's [land, water]", cmSar.consumersAccuracy());
+}
 
 // ---- Variable importance -------------------------------------------------
 var importance = ee.Dictionary(ee.Dictionary(classifier.explain()).get('importance'));
@@ -372,10 +500,13 @@ function roundTo(x, digits) {
 }
 
 // Water area, observed (cloud-free) area and the observed share of the ROI.
-function areaStats(cls) {
+function areaStats(map) {
+  var cls = map.select('water');
+  var radar = map.select('radar_months');
   var s = ee.Image.cat(
     pixelKm2.updateMask(cls.eq(1)).rename('water_km2'),
     pixelKm2.updateMask(cls.mask()).rename('observed_km2'),
+    pixelKm2.updateMask(radar.gt(0)).rename('radar_km2'),
     pixelKm2.rename('roi_km2')
   ).reduceRegion({
     reducer: ee.Reducer.sum(), geometry: roi, scale: CONFIG.areaScale,
@@ -386,6 +517,7 @@ function areaStats(cls) {
     water_km2: roundTo(s.get('water_km2'), 2),
     observed_km2: roundTo(s.get('observed_km2'), 2),
     observed_frac: roundTo(frac, 4),
+    radar_km2: roundTo(s.get('radar_km2'), 2),
     low_coverage: frac.lt(CONFIG.minObservedFraction)
   });
 }
@@ -409,9 +541,10 @@ function cloudPct(year) {
 // ---- Classification of the target year ----------------------------------
 var image = composite(CONFIG.year);
 var classified = classifyYear(CONFIG.year);
-var target = areaStats(classified.select('water'));
+var target = areaStats(classified);
 print('Water area ' + CONFIG.year + ' (km²)', target.get('water_km2'));
 print('Share of the ROI observed in ' + CONFIG.year, target.get('observed_frac'));
+print('Area with at least one month filled by radar in ' + CONFIG.year + ' (km²)', target.get('radar_km2'));
 print('Cloud and cloud-shadow share of all observations in ' + CONFIG.year + ' (%)',
   cloudPct(CONFIG.year));
 
@@ -551,6 +684,10 @@ if (CONFIG.mapping === 'monthly') {
     {min: 0, max: 1, palette: ['ffe082', '4dd0e1', '1565c0']},
     'Water frequency ' + CONFIG.year + ' (share of observed months)', false);
 }
+if (USE_SAR && CONFIG.year >= SAR_START) {
+  Map.addLayer(classified.select('radar_months').selfMask(), {min: 1, max: MONTHS.length,
+    palette: ['f8bbd0', 'c2185b']}, 'Months decided by radar ' + CONFIG.year, false);
+}
 Map.addLayer(classified.select('water').selfMask(), {palette: ['1e88e5']}, 'Water ' + CONFIG.year);
 Map.addLayer(samples.filter(ee.Filter.eq('class', 1)), {color: '00e5ff'}, 'Water samples', false);
 Map.addLayer(samples.filter(ee.Filter.eq('class', 0)), {color: 'ffb300'}, 'Land samples', false);
@@ -558,7 +695,7 @@ Map.addLayer(points, {color: 'ff1744'}, 'Assessment points ' + ASSESS.year, fals
 
 // ---- Water-area time series with coverage --------------------------------
 var series = ee.FeatureCollection(CONFIG.seriesYears.map(function (y) {
-  var stats = areaStats(classifyYear(y).select('water'));
+  var stats = areaStats(classifyYear(y));
   return ee.Feature(null, stats).set({year: y, n_scenes: landsat(y).size(), cloud_pct: cloudPct(y)});
 }));
 
@@ -575,17 +712,19 @@ if (CONFIG.seriesYears.length) {
   print('Years left out of the chart (less than ' + pct + ' % of the ROI observed)',
     series.filter(ee.Filter.eq('low_coverage', 1)).aggregate_array('year'));
   print(ui.Chart.feature.byFeature(series, 'year',
-    ['water_km2', 'observed_km2', 'observed_frac', 'cloud_pct', 'n_scenes', 'low_coverage'])
+    ['water_km2', 'observed_km2', 'observed_frac', 'radar_km2', 'cloud_pct', 'n_scenes', 'low_coverage'])
     .setChartType('Table'));
 }
 
 // ---- Exports -------------------------------------------------------------
 if (CONFIG.exportMap) {
   // Band 1: water (1) / not water (0); band 2: water frequency and band 3:
-  // water probability, both in % (0-100). 255 = never observed.
+  // water probability, both in % (0-100); band 4: months decided by radar.
+  // 255 = never observed.
   Export.image.toDrive({
     image: classified.select('water').addBands(
       classified.select(['water_frequency', 'water_probability']).multiply(100).round())
+      .addBands(classified.select('radar_months'))
       .unmask(255).toByte(),
     description: CONFIG.filePrefix + '_' + CONFIG.year,
     folder: CONFIG.driveFolder, region: roi, scale: 30, maxPixels: 1e13
@@ -621,6 +760,6 @@ if (CONFIG.exportTables) {
   if (CONFIG.seriesYears.length) {
     Export.table.toDrive({collection: series, description: CONFIG.filePrefix + '_area_series',
       folder: CONFIG.driveFolder, fileFormat: 'CSV', selectors: ['year', 'water_km2',
-        'observed_km2', 'observed_frac', 'cloud_pct', 'low_coverage', 'n_scenes']});
+        'observed_km2', 'observed_frac', 'radar_km2', 'cloud_pct', 'low_coverage', 'n_scenes']});
   }
 }
