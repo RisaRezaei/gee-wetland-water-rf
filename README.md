@@ -2,10 +2,11 @@
 
 [![Google Earth Engine](https://img.shields.io/badge/Google%20Earth%20Engine-JavaScript-34A853?logo=googleearth&logoColor=white)](https://code.earthengine.google.com)
 [![Landsat](https://img.shields.io/badge/data-Landsat%205%2F7%2F8%2F9%20C2-0B5394)](https://developers.google.com/earth-engine/datasets/catalog/landsat)
+[![Sentinel-1](https://img.shields.io/badge/radar-Sentinel--1-6A1B9A)](https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S1_GRD)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23646350.svg)](https://doi.org/10.5281/zenodo.23646350)
 
-Map **open water in lakes and wetlands** from Landsat with a **Random Forest** classifier trained on six reflectance bands and eight spectral water indices. Every month of the season is classified on its own, and a pixel is water if it was water in at least half of the months in which it was observed, so the map also shows how often each pixel held water. The script assesses the map with a **stratified random sample** and reports **area-adjusted accuracy and area with 95 % confidence intervals**, then applies the same model to other years to build a **water-area time series** back to 1984, with the observed area and cloud percentage of every year so that clouds are not mistaken for water loss.
+Map **open water in lakes and wetlands** from Landsat with a **Random Forest** classifier trained on six reflectance bands and eight spectral water indices. Every month of the season is classified on its own, and a pixel is water if it was water in at least half of the months in which it was observed, so the map also shows how often each pixel held water. From 2015, months in which clouds hide a pixel from every optical scene are filled with **Sentinel-1 radar**, which sees through clouds, and Sentinel-2 can be added through NASA's Harmonized Landsat Sentinel-2 data. The script assesses the map with a **stratified random sample** and reports **area-adjusted accuracy and area with 95 % confidence intervals**, then applies the same model to other years to build a **water-area time series** back to 1984, with the observed area and cloud percentage of every year so that clouds are not mistaken for water loss.
 
 ![Lake Urmia open water in 1995 and 2025 with the water-area series and accuracy](docs/preview.png)
 
@@ -13,12 +14,12 @@ Map **open water in lakes and wetlands** from Landsat with a **Random Forest** c
 
 ## What the script does
 
-1. Builds a cloud-masked **median composite of each month of the season** from Landsat 5, 7, 8 and 9 Collection 2 surface reflectance (or one composite of the whole season with `mapping: 'seasonal'`, as in version 1.2.0).
+1. Builds a cloud-masked **median composite of each month of the season** from Landsat 5, 7, 8 and 9 Collection 2 surface reflectance (or one composite of the whole season with `mapping: 'seasonal'`, as in version 1.2.0). With `useSentinel2: true`, Sentinel-2 scenes from NASA HLS (HLSS30, from November 2015), already adjusted to the Landsat 8 bands at 30 m (Claverie et al., 2018), go into the same composites.
 2. Uses the six reflectance bands (blue, green, red, NIR, SWIR1, SWIR2) and eight water and vegetation indices: NDVI, NDWI, MNDWI, AWEI<sub>nsh</sub>, AWEI<sub>sh</sub>, WRI, NWI and EWI.
 3. Gets **training samples** in one of two ways:
    - `'auto'`: stratified samples labelled from the [JRC Global Surface Water](https://global-surface-water.appspot.com/) monthly history, in four training years (1990, 2000, 2010, 2020) so that the model sees Landsat 5, 7 and 8. Each month's composite is labelled with JRC's map of that same month. Each composite is sampled in four strata: stable water, other water (shores, seasonal water), land that has been water since 1984 (dry lake bed, shores) and other land, so the hard cases are in the training data. It runs anywhere with no drawing.
    - `'drawn'`: your own points or polygons, drawn as two layers named `water` and `land`.
-4. Classifies every monthly composite. A pixel is **water if it was water in at least half of its observed months**, the same rule the JRC reference uses. The map comes with the **water frequency** (share of the observed months that were water) and the **water probability** (mean share of the trees voting water), so seasonal water and uncertain shore pixels are visible.
+4. Classifies every monthly composite. From 2015, a month in which no optical scene saw a pixel clear is classified by a **second Random Forest on Sentinel-1 radar** (VV, VH and their difference; see below). A pixel is **water if it was water in at least half of its observed months**, the same rule the JRC reference uses. The map comes with the **water frequency** (share of the observed months that were water) and the **water probability** (mean share of the trees voting water), so seasonal water and uncertain shore pixels are visible.
 5. Splits the samples by **spatial blocks** and runs a **hold-out check** (confusion matrix, overall, producer's and user's accuracy, kappa).
 6. Charts **variable importance** for the 14 inputs.
 7. Assesses the **map** with a separate stratified random sample and reports area-weighted accuracy, an **area estimate per class**, and **quantity and allocation disagreement** (see below).
@@ -53,6 +54,27 @@ With JRC as the reference, the numbers measure **agreement with JRC Global Surfa
 This also works for years after 2021, which JRC does not cover.
 
 ## Model tests
+
+### Version 1.4.0: Sentinel-1 radar for cloud gaps
+
+Clouds were the main limit of version 1.3.0: at Loktak Lake, 67–89 % of the monsoon observations are cloud or cloud shadow, and years with too few clear pixels had to be left out of the series. Radar sees through clouds, and open water is a smooth surface that returns little energy to the sensor, so it is dark in both Sentinel-1 polarizations.
+
+Version 1.4.0 builds a median Sentinel-1 composite (IW mode, VV and VH in dB) for each month, smooths it with a 30 m focal median against speckle and adds the VV−VH difference. A second Random Forest is trained on these three bands with the same four strata and JRC monthly labels as the optical model, in 2016, 2018 and 2020. It is used only where no optical scene saw a pixel in that month; where Landsat (or Sentinel-2) saw it, the optical model decides. Radar cannot separate water from radar shadow in steep terrain, so following Twele et al. (2016), radar never maps water on ground more than 15 m above the nearest drainage (height above nearest drainage, HAND; Nobre et al., 2011; from MERIT Hydro, Yamazaki et al., 2019).
+
+Tested at Loktak Lake, summer 2020 (1,000 points per map class, JRC monthly reference):
+
+| Loktak Lake, 2020 map | Sampling frame (mapped and in the JRC reference) | Map overall accuracy |
+|---|---|---|
+| v1.3.0, Landsat only | 429.9 km² | 0.963 ± 0.008 |
+| **v1.4.0, Landsat + Sentinel-1 radar (default)** | **502.6 km²** | **0.957 ± 0.008** |
+| v1.4.0 with `useSentinel2: true` (+ Sentinel-2) | 502.6 km² | 0.955 ± 0.009 |
+
+- **The map now covers the whole lake in cloudy months.** In 2020, the mapped area that can be checked against JRC grew by 17 % (from 429.9 to 502.6 km²), and the year now passes the 95 % coverage check, which it failed before. Every pixel of the ROI had at least one month decided by radar.
+- **The agreement with JRC stayed the same within the 95 % confidence intervals** (0.963 → 0.957), although the larger frame now includes the cloudiest pixels, which version 1.3.0 left out.
+- The radar model's own hold-out check at Loktak Lake: overall 0.91, producer's accuracy for water 0.92, user's accuracy for water 0.83. It is weaker than the optical model (0.98), which is why it only fills gaps.
+- At Lake Urmia, which is almost cloud-free in summer, the 2020 map has an overall accuracy of 0.987 ± 0.006 with and without radar (1,000 points per class, 30 m); radar decided at least one month on 147 km² of the 2025 map (with Sentinel-2 on).
+- **Sentinel-2 is optional.** It adds observations, but it did not raise the agreement with JRC at Loktak Lake (JRC itself is built from Landsat only), and with about four times as many scenes it makes the script much slower on large areas such as Lake Urmia. Use it for small, cloudy lakes.
+- Sentinel-1 has acquired data over most areas since 2015–2016 (over Loktak Lake there is no radar scene in summer 2015, so 2015 is still flagged). After Sentinel-1B failed in December 2021, there were fewer acquisitions until Sentinel-1C began in 2025.
 
 ### Version 1.3.0: monthly maps and water frequency
 
@@ -114,6 +136,11 @@ To run the second example, set `roi: EXAMPLES.loktak`.
 | `season` | `['07-01', '09-30']` | Month-day window of the composite (within one calendar year; the script stops with a message otherwise) |
 | `maxSceneCloud` | `60` | Scenes above this cloud cover (%) are skipped |
 | `useLandsat7` | `true` | Include Landsat 7 (gaps after 2003 are filled by the median where other sensors exist) |
+| `useSentinel2` | `false` | Add Sentinel-2 from NASA HLS (HLSS30, from November 2015) to the optical composites; slower on large areas |
+| `sar.use` | `true` | Fill cloud gaps with Sentinel-1 radar from 2015 (`'monthly'` mapping only); `false` = version 1.3.0 |
+| `sar.trainYears` | `[2016, 2018, 2020]` | JRC label years for the radar model (2015–2021) |
+| `sar.maxHand` | `15` | Radar never maps water more than this many metres above the nearest drainage (MERIT Hydro) |
+| `sar.speckleRadius` | `30` | Radius (m) of the focal median against speckle |
 | `mapping` | `'monthly'` | `'monthly'`: classify each month and keep water seen in at least half of the observed months; `'seasonal'`: one composite of the whole season (version 1.2.0) |
 | `trainingSource` | `'auto'` | `'auto'` (JRC labels) or `'drawn'` (your `water` / `land` layers) |
 | `trainYears` | `[1990, 2000, 2010, 2020]` | Label years for `'auto'` (1984–2021) |
@@ -131,11 +158,11 @@ To run the second example, set `roi: EXAMPLES.loktak`.
 
 ## Outputs
 
-- `wetland_water_rf_<year>.tif`: three bands at 30 m: water (1 = water, 0 = not water), water frequency (% of the observed months that were water) and water probability (mean % of trees voting water); 255 = never observed.
+- `wetland_water_rf_<year>.tif`: four bands at 30 m: water (1 = water, 0 = not water), water frequency (% of the observed months that were water), water probability (mean % of trees voting water) and the number of months decided by radar; 255 = never observed.
 - `wetland_water_rf_map_accuracy.csv`: per class (`land`, `water`): mapped and area-adjusted km² with 95 % CI, user's and producer's accuracy with 95 % CI, number of points; one `overall` row with overall accuracy and CI, quantity and allocation disagreement, sampling-frame area and share of the ROI.
 - `wetland_water_rf_assessment_points_<year>.csv`: `lon`, `lat`, `map`, `reference` for every assessment point.
 - `wetland_water_rf_holdout.csv`: hold-out overall accuracy, kappa, per-class accuracies, sample counts, block size and the importance of each index.
-- `wetland_water_rf_area_series.csv`: `year`, `water_km2`, `observed_km2`, `observed_frac`, `cloud_pct`, `low_coverage` (1 = below `minObservedFraction`), `n_scenes`.
+- `wetland_water_rf_area_series.csv`: `year`, `water_km2`, `observed_km2`, `observed_frac`, `radar_km2` (area with at least one month decided by radar), `cloud_pct`, `low_coverage` (1 = below `minObservedFraction`), `n_scenes`.
 
 ## Notes
 
@@ -143,28 +170,38 @@ To run the second example, set `roi: EXAMPLES.loktak`.
 - The model is trained once and applied to every year, so all years are classified the same way. The map accuracy is estimated for `assessment.year` only; other years use the same model and processing, but their accuracy is not measured.
 - `observed_km2` is the part of the ROI with at least one clear observation in the composite. A flagged year's `water_km2` covers only the observed part, so it is not comparable with the other years.
 - `cloud_pct` is the share of all observations of the ROI in the season that Landsat's QA band marks as cloud, dilated cloud or cloud shadow. It counts every scene of the season, also those skipped by `maxSceneCloud`, so it shows how cloudy the season was. It is empty when the season has no scene at all. `n_scenes` counts only the scenes used in the composite.
-- With `'auto'`, labels come from the JRC monthly history, so the map follows JRC's definition of open water. Your own samples are better for turbid, saline or vegetated water. Landsat does not see water under vegetation.
+- With `'auto'`, labels come from the JRC monthly history, so the map follows JRC's definition of open water. Your own samples are better for turbid, saline or vegetated water. Landsat does not see water under vegetation, and neither does the radar model: C-band radar sees flooded vegetation as bright, not dark, so it is mapped as land.
+- Wind roughens open water and makes it brighter on radar, so radar may miss water on windy days. Radar is only used where no optical scene saw the pixel, and `radar_months` shows where that happened.
+- `cloud_pct` and `observed_frac` count optical and radar observations together from 2015; before 2015 they count optical observations only.
 - Large regions: raise `areaScale` or `tileScale` if you hit memory limits. The assessment sums run at 30 m.
 - `'monthly'` classifies one composite per month instead of one per season (three times as many with the default July–September season), so the Console needs longer, above all for the area series. If it is slow, run the series from the **Tasks** tab (`wetland_water_rf_area_series.csv`), shorten `seriesYears`, or use `mapping: 'seasonal'` for a quick first look.
 
 ## Data
 
 - Landsat Collection 2 Level-2: [`LANDSAT/LT05/C02/T1_L2`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LT05_C02_T1_L2), [`LE07`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LE07_C02_T1_L2), [`LC08`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC08_C02_T1_L2), [`LC09`](https://developers.google.com/earth-engine/datasets/catalog/LANDSAT_LC09_C02_T1_L2)
+- Sentinel-1 GRD (IW, VV + VH): [`COPERNICUS/S1_GRD`](https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S1_GRD)
+- NASA Harmonized Landsat Sentinel-2, Sentinel-2 part (optional): [`NASA/HLS/HLSS30/v002`](https://developers.google.com/earth-engine/datasets/catalog/NASA_HLS_HLSS30_v002) (Claverie et al., 2018)
+- MERIT Hydro height above nearest drainage: [`MERIT/Hydro/v1_0_1`](https://developers.google.com/earth-engine/datasets/catalog/MERIT_Hydro_v1_0_1) (Yamazaki et al., 2019)
 - JRC Global Surface Water yearly and monthly history: [`JRC/GSW1_4/YearlyHistory`](https://developers.google.com/earth-engine/datasets/catalog/JRC_GSW1_4_YearlyHistory), [`JRC/GSW1_4/MonthlyHistory`](https://developers.google.com/earth-engine/datasets/catalog/JRC_GSW1_4_MonthlyHistory) (Pekel et al., 2016)
 
 ## References
 
+- Claverie, M., Ju, J., Masek, J. G., Dungan, J. L., Vermote, E. F., Roger, J.-C., Skakun, S. V., & Justice, C. (2018). The Harmonized Landsat and Sentinel-2 surface reflectance data set. *Remote Sensing of Environment*, 219, 145–161. https://doi.org/10.1016/j.rse.2018.09.002
 - Mueller, N., Lewis, A., Roberts, D., Ring, S., Melrose, R., Sixsmith, J., Lymburner, L., McIntyre, A., Tan, P., Curnow, S., & Ip, A. (2016). Water observations from space: Mapping surface water from 25 years of Landsat imagery across Australia. *Remote Sensing of Environment*, 174, 341–352. https://doi.org/10.1016/j.rse.2015.11.003
+- Nobre, A. D., Cuartas, L. A., Hodnett, M., Rennó, C. D., Rodrigues, G., Silveira, A., Waterloo, M., & Saleska, S. (2011). Height Above the Nearest Drainage – a hydrologically relevant new terrain model. *Journal of Hydrology*, 404(1–2), 13–29. https://doi.org/10.1016/j.jhydrol.2011.03.051
 - Olofsson, P., Foody, G. M., Herold, M., Stehman, S. V., Woodcock, C. E., & Wulder, M. A. (2014). Good practices for estimating area and assessing accuracy of land change. *Remote Sensing of Environment*, 148, 42–57. https://doi.org/10.1016/j.rse.2014.02.015
 - Pekel, J.-F., Cottam, A., Gorelick, N., & Belward, A. S. (2016). High-resolution mapping of global surface water and its long-term changes. *Nature*, 540, 418–422. https://doi.org/10.1038/nature20584
 - Pickens, A. H., Hansen, M. C., Hancher, M., Stehman, S. V., Tyukavina, A., Potapov, P., Marroquin, B., & Sherani, Z. (2020). Mapping and sampling to characterize global inland water dynamics from 1999 to 2018 with full Landsat time-series. *Remote Sensing of Environment*, 243, 111792. https://doi.org/10.1016/j.rse.2020.111792
 - Pontius, R. G., & Millones, M. (2011). Death to Kappa: birth of quantity disagreement and allocation disagreement for accuracy assessment. *International Journal of Remote Sensing*, 32(15), 4407–4429. https://doi.org/10.1080/01431161.2011.552923
 - Roy, D. P., Kovalskyy, V., Zhang, H. K., Vermote, E. F., Yan, L., Kumar, S. S., & Egorov, A. (2016). Characterization of Landsat-7 to Landsat-8 reflective wavelength and normalized difference vegetation index continuity. *Remote Sensing of Environment*, 185, 57–70. https://doi.org/10.1016/j.rse.2015.12.024
+- Twele, A., Cao, W., Plank, S., & Martinis, S. (2016). Sentinel-1-based flood mapping: a fully automated processing chain. *International Journal of Remote Sensing*, 37(13), 2990–3004. https://doi.org/10.1080/01431161.2016.1192304
 - Wadoux, A. M. J.-C., Heuvelink, G. B. M., de Bruin, S., & Brus, D. J. (2021). Spatial cross-validation is not the right way to evaluate map accuracy. *Ecological Modelling*, 457, 109692. https://doi.org/10.1016/j.ecolmodel.2021.109692
+- Yamazaki, D., Ikeshima, D., Sosa, J., Bates, P. D., Allen, G. H., & Pavelsky, T. M. (2019). MERIT Hydro: A high-resolution global hydrography map based on latest topography dataset. *Water Resources Research*, 55(6), 5053–5073. https://doi.org/10.1029/2019WR024873
 - Yue, L., Li, B., Zhu, S., Yuan, Q., & Shen, H. (2023). A fully automatic and high-accuracy surface water mapping framework on Google Earth Engine using Landsat time-series. *International Journal of Digital Earth*. https://doi.org/10.1080/17538947.2023.2166606
 
 ## Changelog
 
+- **1.4.0** (2026-11-30): from 2015, months that clouds hide from every optical scene are classified by a second Random Forest on Sentinel-1 radar (VV, VH, VV−VH), limited to ground at most 15 m above the nearest drainage; new `radar_months` band and `radar_km2` column; optional Sentinel-2 from NASA HLS (`useSentinel2`). At Loktak Lake, the checked map area in 2020 grew by 17 % and the year now passes the coverage check, with the same agreement with JRC within the confidence intervals (see Model tests).
 - **1.3.0** (2026-11-23): each month of the season is classified on its own and a pixel is water if it was water in at least half of its observed months, the same rule as the JRC reference (`mapping: 'monthly'`, new default; `'seasonal'` keeps version 1.2.0); `'auto'` training composites labelled with JRC's map of the same month; water frequency and water probability added to the map and the GeoTIFF. Map accuracy rose or stayed the same in all four tests, most at Loktak Lake in 2005 (see Model tests).
 - **1.2.0** (2026-11-20): `'auto'` training labels from the JRC monthly history of the composite's months in four years (1990, 2000, 2010, 2020), sampled in four strata that include shores, seasonal water and dry lake beds; the six reflectance bands added to the inputs. Map accuracy rose in both examples and the water-area bias at Loktak Lake almost disappeared (see Model tests).
 - **1.1.0** (2026-11-18): area-adjusted map accuracy and area estimates with 95 % CIs (Olofsson et al., 2014); quantity and allocation disagreement (Pontius & Millones, 2011); spatially blocked hold-out; observed area, observed share, cloud percentage and a low-coverage flag in the area series; a second, small and cloudy example (Loktak Lake); assessment points exported for relabelling.
@@ -172,7 +209,7 @@ To run the second example, set `roi: EXAMPLES.loktak`.
 
 ## Cite this tool
 
-Abbasalizadehrezaei, P. (2026). *Wetland Water Mapping with Random Forest* (Version 1.3.0) [Software]. Zenodo. https://doi.org/10.5281/zenodo.23646350
+Abbasalizadehrezaei, P. (2026). *Wetland Water Mapping with Random Forest* (Version 1.4.0) [Software]. Zenodo. https://doi.org/10.5281/zenodo.23646350
 
 GitHub also offers a ready-made citation under **Cite this repository** (from [CITATION.cff](CITATION.cff)).
 
